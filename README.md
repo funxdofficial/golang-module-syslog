@@ -202,6 +202,7 @@ config := &logger.LoggerConfig{
 - **`Type`** (LogType, required) - Type logging: `"console"`, `"file"`, atau `"all"`
 - **`BufferSize`** (int, optional) - Buffer size untuk async logging channel. Default: `1000`. Mengatur kapasitas antrean; bila penuh, pesan baru dibuang dan jumlahnya dilaporkan ke stderr dalam satu baris (`dropped N messages`).
 - **`MinLevel`** (string, optional) - Level terendah yang dicetak. Urutan: `TRACE < DEBUG < INFO < SUCCESS < WARNING < ERROR < FATAL`. Tidak peka huruf besar/kecil. Kosong = semua level dicetak. Nilai tak dikenal membuat `StartLogger` mengembalikan error. Level custom (di luar daftar) selalu dicetak.
+- **`MaskJSONKeys`** (map[string]string, optional) - Nama key JSON → aturan `"depan,belakang"` untuk me-mask body HTTP mentah dan `MaskJSON`. Lihat [Masking Data Sensitif](#masking-data-sensitif).
 
 **Format output:**
 - Setiap entri log selalu satu baris dan UTF-8 valid (mencegah log injection): `\n` dan `\r` di dalam pesan/body ditulis sebagai teks `\n` dan `\r`, karakter kontrol lain (ESC, backspace, kontrol C1, karakter pembalik arah teks seperti U+202E) sebagai `\xNN` atau `\uNNNN`, dan byte yang bukan UTF-8 (mis. body biner) dibuang. Tab dibiarkan.
@@ -340,6 +341,68 @@ Tanpa / dengan context / formatted (`Trace`, `Tracef`, `TraceCtx`, `TracefCtx`, 
 - `LogRequestBody` - Optional, default `false`. Catat body request (maks 4 KB) di `StartFromRequest` / `StartFromHTTPRequestInfo` bila `Body` kosong. Default mati karena request sering berisi password / token.
 - `Message` - Optional, default: "Request started"
 - `Level` - Optional, default: "INFO"
+
+## Masking Data Sensitif
+
+Tandai field struct dengan tag `sysmask:"depan,belakang"`. Saat struct itu dikirim sebagai argumen log, nilainya otomatis di-mask: `depan` karakter pertama dan `belakang` karakter terakhir tetap terlihat, sisanya `*`.
+
+```go
+type User struct {
+    Name  string
+    Phone string  `sysmask:"2,2"` // "081234567889"     -> "08********89"
+    NIK   string  `sysmask:"4,0"` // "3171234567890001" -> "3171************"
+    Email *string `sysmask:"1,4"` // "budi@example.com" -> "b***********.com"
+}
+
+appLogger.Infof("user=%+v", u)       // juga &u, []User, map[string]User, struct bersarang
+appLogger.InfofCtx(ctx, "user=%v", u)
+```
+
+Aturan:
+- Dihitung per karakter (rune), aman untuk teks non-ASCII.
+- Nilai yang tidak lebih panjang dari `depan+belakang` di-mask penuh (mis. `"2,2"` pada `"1234"` → `****`).
+- Tag rusak (mis. `sysmask:"x"`) → mask penuh.
+- Berlaku untuk field `string`, tipe turunan string, dan `*string`. Field bertag dengan tipe lain (mis. `int`) diganti zero value (disembunyikan penuh) — pakai `string` bila ingin mask sebagian.
+- Ikut menelusuri struct bersarang, pointer, slice, array, nilai map, dan field `interface{}`.
+- Data asli tidak diubah; yang di-mask adalah salinan untuk log.
+
+Batasan:
+- Field huruf kecil yang **bertag** ikut di-mask, begitu juga isi struct embedded (`struct{ contact }` maupun `struct{ *contact }`). Field huruf kecil **tanpa** tag tidak ditelusuri: tag di dalam struct yang dipegang field seperti itu (mis. `detail contact`) tidak di-mask — beri field tersebut huruf besar. Memberi tag pada field bertipe struct menyembunyikan seluruh isinya, bukan me-mask field di dalamnya.
+- Data melingkar aman: pointer melingkar (`n.Next = n`) tetap melingkar di salinan yang sudah di-mask; map/slice yang berisi dirinya sendiri dikosongkan di titik siklusnya. Data bersarang dalam (linked list panjang, JSON hasil `json.Unmarshal`) tidak dipotong.
+- Kunci map tidak di-mask (mengubahnya bisa menggabungkan entri); jangan pakai struct berisi data sensitif sebagai kunci map.
+- Otomatis hanya saat **struct** dikirim ke logger. String yang sudah jadi (mis. hasil `json.Marshal(u)`) tidak di-mask otomatis — pakai `logger.Mask` atau `MaskJSON` di bawah.
+
+### Body JSON dari struct: `logger.Mask`
+
+`logger.Mask(v)` mengembalikan salinan `v` yang sudah di-mask, cocok untuk dijadikan body JSON:
+
+```go
+var req CreateUserRequest // Phone string `json:"phone" sysmask:"2,2"`
+_ = json.NewDecoder(r.Body).Decode(&req)
+
+body, _ := json.Marshal(logger.Mask(req)) // {"phone":"08********89", ...}
+ctx := appLogger.Start(r.Context(), logger.StartConfig{Body: string(body)})
+```
+
+### Body HTTP mentah: `MaskJSONKeys`
+
+Body yang ditangkap logger sendiri (`StartConfig.LogRequestBody`, `MiddlewareConfig.LogResponseBody`) belum punya struct, jadi di-mask berdasarkan **nama key** JSON:
+
+```go
+appLogger, _ := logger.StartLogger(&logger.LoggerConfig{
+    MaskJSONKeys: map[string]string{"phone": "2,2", "password": "0,0", "card_number": "0,4"},
+})
+// {"user":{"Phone":"081234567889"}} -> {"user":{"Phone":"08********89"}}
+
+masked := appLogger.MaskJSON(rawBody) // untuk string JSON milikmu sendiri
+```
+
+- Key dicocokkan tanpa beda huruf besar/kecil, di level mana pun (termasuk di dalam array).
+- String dan angka di-mask sesuai aturan; object/array/bool di key itu diganti `"****"`; `null` dibiarkan.
+- Body di-mask selagi JSON masih utuh, **baru** dipotong ke 4 KB. Karena itu, bila `MaskJSONKeys` diisi, body ditangkap sampai 64 KB per request.
+- Body yang bukan JSON utuh (form, teks, JSON > 64 KB) **disembunyikan seluruhnya** bila memuat salah satu nama key; bila tidak, dicatat apa adanya.
+- Hasilnya JSON ringkas dengan key terurut abjad (urutan asli tidak dipertahankan).
+- Body yang kamu isi sendiri di `StartConfig.Body` / `Stop` tidak di-mask otomatis: lewatkan dulu ke `MaskJSON` atau pakai `logger.Mask`.
 
 ## Warna Output
 

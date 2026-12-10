@@ -70,7 +70,7 @@ func (l *Logger) StartFromHTTPRequestInfo(reqInfo HTTPRequestInfo, config StartC
 		}
 		// Aturan sama dengan StartFromRequest: body request hanya bila diminta, maks 4 KB.
 		if config.LogRequestBody && config.Body == "" {
-			config.Body = truncateBody([]byte(reqInfo.Body()))
+			config.Body = l.bodyForLog([]byte(reqInfo.Body()))
 		}
 	}
 	return l.Start(ctx, config)
@@ -172,7 +172,10 @@ func (l *Logger) handleHTTPRequest(
 	}
 	ctx := l.StartFromHTTPRequestInfo(reqInfo, startConfig)
 
-	wrapped := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK, captureBody: logBody}
+	wrapped := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
+	if logBody {
+		wrapped.captureLimit = l.bodyCaptureLimit()
+	}
 
 	// Handler panic: tetap catat STOP sebagai ERROR, lalu panic ulang supaya perilaku net/http tidak berubah.
 	defer func() {
@@ -181,7 +184,7 @@ func (l *Logger) handleHTTPRequest(
 			if rec == http.ErrAbortHandler {
 				l.Stop(ctx, "WARNING", "Request aborted", "")
 			} else {
-				l.Stop(ctx, "ERROR", fmt.Sprintf("Request panicked: %v", rec), "")
+				l.Stop(ctx, "ERROR", fmt.Sprintf("Request panicked: %v", maskArgs([]interface{}{rec})...), "")
 			}
 			panic(rec)
 		}
@@ -192,7 +195,7 @@ func (l *Logger) handleHTTPRequest(
 	status := wrapped.statusCode
 	body := ""
 	if len(wrapped.body) > 0 {
-		body = truncateBody(wrapped.body)
+		body = l.bodyForLog(wrapped.body)
 	}
 	wrapped.mu.Unlock()
 
@@ -223,11 +226,11 @@ func (l *Logger) StandardHTTPMiddleware(config MiddlewareConfig) func(http.Handl
 // responseWriter wraps http.ResponseWriter untuk capture status code dan body
 type responseWriter struct {
 	http.ResponseWriter
-	mu          sync.Mutex
-	statusCode  int
-	wroteHeader bool // status final sudah terkirim; WriteHeader berikutnya diabaikan net/http, jadi juga di sini
-	captureBody bool // dari MiddlewareConfig.LogResponseBody
-	body        []byte
+	mu           sync.Mutex
+	statusCode   int
+	wroteHeader  bool // status final sudah terkirim; WriteHeader berikutnya diabaikan net/http, jadi juga di sini
+	captureLimit int  // byte body yang ditangkap (0 = tidak; dari MiddlewareConfig.LogResponseBody)
+	body         []byte
 }
 
 func (rw *responseWriter) WriteHeader(code int) {
@@ -254,8 +257,8 @@ func (rw *responseWriter) markBodyStarted() {
 func (rw *responseWriter) Write(b []byte) (int, error) {
 	rw.mu.Lock()
 	rw.markBodyStarted()
-	// Simpan maksimal maxLoggedBodyBytes+1 byte (lebihnya cukup untuk penanda truncated).
-	if room := maxLoggedBodyBytes + 1 - len(rw.body); rw.captureBody && room > 0 {
+	// Simpan maksimal captureLimit+1 byte (lebihnya cukup untuk tahu body terpotong).
+	if room := rw.captureLimit + 1 - len(rw.body); rw.captureLimit > 0 && room > 0 {
 		rw.body = append(rw.body, b[:min(room, len(b))]...)
 	}
 	rw.mu.Unlock()
@@ -266,7 +269,7 @@ func (rw *responseWriter) Write(b []byte) (int, error) {
 // tidak perlu ditangkap. Bila ditangkap, lewat Write; struct{io.Writer} mencegah io.Copy
 // memanggil ReadFrom ini lagi (rekursi).
 func (rw *responseWriter) ReadFrom(src io.Reader) (int64, error) {
-	if rf, ok := rw.ResponseWriter.(io.ReaderFrom); ok && !rw.captureBody {
+	if rf, ok := rw.ResponseWriter.(io.ReaderFrom); ok && rw.captureLimit == 0 {
 		rw.mu.Lock()
 		rw.markBodyStarted()
 		rw.mu.Unlock()

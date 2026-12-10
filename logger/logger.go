@@ -117,6 +117,10 @@ type LoggerConfig struct {
 	Type        LogType // Type of logging: "console", "file", atau "all"
 	BufferSize  int     // Buffer size untuk async logging channel (default: 1000)
 	MinLevel    string  // MinLevel: level terendah yang dicetak. Urutan: TRACE < DEBUG < INFO < SUCCESS < WARNING < ERROR < FATAL.
+	// MaskJSONKeys: nama key JSON (tanpa beda huruf besar/kecil, di level mana pun) -> aturan
+	// "depan,belakang" seperti tag sysmask. Dipakai untuk body HTTP mentah (LogRequestBody,
+	// LogResponseBody) dan Logger.MaskJSON. Contoh: {"phone": "2,2", "password": "0,0"}.
+	MaskJSONKeys map[string]string
 }
 
 var levelRank = map[string]int{"TRACE": 0, "DEBUG": 1, "INFO": 2, "SUCCESS": 3, "WARNING": 4, "ERROR": 5, "FATAL": 6}
@@ -145,8 +149,9 @@ type Logger struct {
 	lastFileErr        string        // error tulis file terakhir; hanya dipakai worker (cetak sekali, bukan per baris)
 	useFile            bool
 	enableConsole      bool
-	defaultServiceName string // default dari LoggerConfig.ServiceName
-	minRank            int    // dari LoggerConfig.MinLevel; level di bawahnya dibuang
+	defaultServiceName string              // default dari LoggerConfig.ServiceName
+	minRank            int                 // dari LoggerConfig.MinLevel; level di bawahnya dibuang
+	maskJSONKeys       map[string]maskRule // dari LoggerConfig.MaskJSONKeys, key huruf kecil
 	hostname           string
 	ipAddress          string
 
@@ -316,11 +321,11 @@ func (l *Logger) StartFromRequest(r *http.Request, config StartConfig) context.C
 
 	// Baca maksimal maxLoggedBodyBytes, lalu kembalikan body utuh untuk handler.
 	if config.LogRequestBody && config.Body == "" && r != nil && r.Body != nil {
-		head, err := io.ReadAll(io.LimitReader(r.Body, maxLoggedBodyBytes+1))
+		head, err := io.ReadAll(io.LimitReader(r.Body, int64(l.bodyCaptureLimit())+1))
 		// Body kosong: r.Body tidak disentuh, supaya http.NoBody tetap (kalau diganti, request keluar jadi chunked).
 		if len(head) > 0 {
 			if err == nil {
-				config.Body = truncateBody(head)
+				config.Body = l.bodyForLog(head)
 			}
 			r.Body = struct {
 				io.Reader
@@ -418,6 +423,7 @@ func StartLogger(config *LoggerConfig) (*Logger, error) {
 		enableConsole:      enableConsole,
 		defaultServiceName: config.ServiceName,
 		minRank:            minRank,
+		maskJSONKeys:       parseMaskJSONKeys(config.MaskJSONKeys),
 		hostname:           getHostname(),
 		ipAddress:          getLocalIP(),
 		logChan:            make(chan *logMessage, bufferSize), // Buffered channel with configurable capacity
@@ -661,7 +667,8 @@ func formatBody(message string, args []interface{}) string {
 	if len(args) == 0 {
 		return message
 	}
-	return fmt.Sprintf(message, args...)
+	// Struct bertag `sysmask` di-mask sebelum diformat (lihat mask.go).
+	return fmt.Sprintf(message, maskArgs(args)...)
 }
 
 func (p standardLogParts) plainLine() string {
