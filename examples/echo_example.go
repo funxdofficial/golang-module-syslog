@@ -8,6 +8,7 @@ import (
 
 	"github.com/funxdofficial/golang-module-syslog/logger"
 	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
 )
 
 var log *logger.Logger
@@ -41,10 +42,6 @@ func (r *EchoRequestInfo) Body() string {
 	return ""
 }
 
-func (r *EchoRequestInfo) Header(key string) string {
-	return r.c.Request().Header.Get(key)
-}
-
 func (r *EchoRequestInfo) Context() context.Context {
 	return r.c.Request().Context()
 }
@@ -67,18 +64,18 @@ func EchoMiddleware() echo.MiddlewareFunc {
 
 			// Process request
 			err := next(c)
-
-			// Stop logging
-			level := "SUCCESS"
-			if c.Response().Status >= 400 {
-				level = "ERROR"
-			} else if c.Response().Status >= 300 {
-				level = "WARNING"
+			// Di Echo status error baru ditulis error handler setelah middleware selesai;
+			// tanpa c.Error di sini, 404/500 terbaca sebagai 200 SUCCESS.
+			if err != nil {
+				c.Error(err)
 			}
+
+			// Stop logging (aturan status -> level sama dengan StandardHTTPMiddleware)
+			level := logger.LevelFromStatusCode(c.Response().Status)
 
 			log.Stop(ctx, level, "Request completed", "")
 
-			return err
+			return nil // error sudah ditangani c.Error di atas
 		}
 	}
 }
@@ -86,8 +83,9 @@ func EchoMiddleware() echo.MiddlewareFunc {
 func main() {
 	defer log.Close()
 
+	// Recover di DALAM middleware logger: panic jadi error 500, sehingga STOP tetap tercatat.
 	e := echo.New()
-	e.Use(EchoMiddleware())
+	e.Use(EchoMiddleware(), middleware.Recover())
 
 	e.GET("/users", func(c echo.Context) error {
 		log.InfoCtx(c.Request().Context(), "Getting users")
@@ -99,5 +97,8 @@ func main() {
 		return c.JSON(201, map[string]string{"message": "User created"})
 	})
 
-	e.Start(":8080")
+	// Error start (mis. port sudah dipakai) dicatat; tanpa ini program keluar diam-diam.
+	if err := e.Start(":8080"); err != nil {
+		log.Error("server stopped: %v", err)
+	}
 }

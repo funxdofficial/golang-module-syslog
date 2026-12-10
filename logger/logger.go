@@ -1,10 +1,11 @@
 package logger
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"os"
@@ -12,22 +13,11 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
-)
-
-// LogLevel represents the severity level of a log entry
-type LogLevel int
-
-const (
-	LevelError LogLevel = iota
-	LevelWarning
-	LevelSuccess
-	LevelInfo
-	LevelTrace
-	LevelDebug
-	LevelFatal
 )
 
 // jakartaTZ memuat lokasi Asia/Jakarta sekali (thread-safe). Jika gagal, dipakai UTC+7 (WIB).
@@ -82,8 +72,8 @@ const (
 	FlagStop  LogFlag = "STOP"
 )
 
-// LogEntry represents a log entry with all mandatory fields
-type LogEntry struct {
+// logEntry represents a log entry with all mandatory fields
+type logEntry struct {
 	Timestamp     string
 	LogLevel      string
 	TransactionID string
@@ -100,14 +90,15 @@ type LogEntry struct {
 
 // StartConfig represents configuration for starting a log entry
 type StartConfig struct {
-	ServiceName   string
-	Endpoint      string
-	Method        string
-	TransactionID string
-	TraceID       string
-	Body          string
-	Message       string
-	Level         string
+	ServiceName    string
+	Endpoint       string
+	Method         string
+	TransactionID  string
+	TraceID        string
+	Body           string
+	Message        string
+	Level          string
+	LogRequestBody bool
 }
 
 // LogType represents the type of logging output
@@ -125,17 +116,24 @@ type LoggerConfig struct {
 	LogFile     string  // Path to log file (required jika Type = "file" atau "all")
 	Type        LogType // Type of logging: "console", "file", atau "all"
 	BufferSize  int     // Buffer size untuk async logging channel (default: 1000)
+	MinLevel    string  // MinLevel: level terendah yang dicetak. Urutan: TRACE < DEBUG < INFO < SUCCESS < WARNING < ERROR < FATAL.
+	// MaskJSONKeys: nama key JSON (tanpa beda huruf besar/kecil, di level mana pun) -> aturan
+	// "depan,belakang" seperti tag sysmask. Dipakai untuk body HTTP mentah (LogRequestBody,
+	// LogResponseBody) dan Logger.MaskJSON. Contoh: {"phone": "2,2", "password": "0,0"}.
+	MaskJSONKeys map[string]string
 }
+
+var levelRank = map[string]int{"TRACE": 0, "DEBUG": 1, "INFO": 2, "SUCCESS": 3, "WARNING": 4, "ERROR": 5, "FATAL": 6}
 
 // logMessage represents a log message to be written asynchronously
 type logMessage struct {
 	level     string
 	uuid      string
-	message   string
-	args      []interface{}
-	entry     *LogEntry // For mandatory fields logging
+	body      string    // pesan yang sudah diformat di goroutine pemanggil (args tidak boleh dibaca worker: data race)
+	time      time.Time // waktu saat log dipanggil, bukan saat worker menulis
+	entry     *logEntry // For mandatory fields logging
 	formatted string    // Pre-formatted message (optional)
-	// Caller info (captured at log call time, not worker time)
+	// Caller info (diambil saat log dipanggil, bukan di worker)
 	file     string
 	line     int
 	function string
@@ -143,14 +141,17 @@ type logMessage struct {
 
 // Logger is the main logging structure
 type Logger struct {
-	errorLog           *log.Logger
-	warningLog         *log.Logger
-	successLog         *log.Logger
-	infoLog            *log.Logger
+	fileMu             sync.Mutex // melindungi file+fileBuf: ditukar oleh Reopen, ditulis oleh worker
 	file               *os.File
+	fileBuf            *bufio.Writer // buffer ke file; di-flush saat antrean kosong, Reopen, Close
+	stdout, stderr     *bufio.Writer // buffer console; hanya dipakai worker (dan Close setelah worker selesai)
+	logFile            string        // path, untuk Reopen
+	lastFileErr        string        // error tulis file terakhir; hanya dipakai worker (cetak sekali, bukan per baris)
 	useFile            bool
 	enableConsole      bool
-	defaultServiceName string // default dari LoggerConfig.ServiceName
+	defaultServiceName string              // default dari LoggerConfig.ServiceName
+	minRank            int                 // dari LoggerConfig.MinLevel; level di bawahnya dibuang
+	maskJSONKeys       map[string]maskRule // dari LoggerConfig.MaskJSONKeys, key huruf kecil
 	hostname           string
 	ipAddress          string
 
@@ -159,8 +160,9 @@ type Logger struct {
 	wg         sync.WaitGroup
 	closeOnce  sync.Once
 	closed     chan struct{}
-	shutdownMu sync.Mutex // serializes enqueue vs shutdown
-	isShutdown bool       // once true, no new messages enter logChan
+	shutdownMu sync.Mutex   // serializes enqueue vs shutdown
+	isShutdown bool         // once true, no new messages enter logChan
+	dropped    atomic.Int64 // pesan dibuang karena channel penuh; dilaporkan worker ke stderr
 }
 
 // getLocalIP returns the local IP address
@@ -301,78 +303,47 @@ func WithHTTPRequest(ctx context.Context, r *http.Request) context.Context {
 	return ctx
 }
 
+// maxLoggedBodyBytes membatasi body request/response yang dibaca dan dicatat ke log.
+const maxLoggedBodyBytes = 4096
+
 // StartFromRequest creates context from HTTP request and logs START event
 // Ini adalah helper untuk otomatis extract method dan routing dari HTTP request
 func (l *Logger) StartFromRequest(r *http.Request, config StartConfig) context.Context {
 	if l == nil {
 		return context.Background()
 	}
+	// Turunkan dari context request supaya pembatalan (client putus) dan nilai dari middleware lain ikut.
 	ctx := context.Background()
-
-	// Extract method dan endpoint dari HTTP request (otomatis)
+	if r != nil {
+		ctx = r.Context()
+	}
 	ctx = WithHTTPRequest(ctx, r)
 
-	// Override dengan config jika ada
-	if config.Method != "" {
-		ctx = WithMethod(ctx, config.Method)
-	}
-	if config.Endpoint != "" {
-		ctx = WithEndpoint(ctx, config.Endpoint)
-	}
-
-	// Set service name: dari config atau default dari LoggerConfig (satu kesatuan)
-	serviceName := config.ServiceName
-	if serviceName == "" {
-		serviceName = l.defaultServiceName
-	}
-	if serviceName != "" {
-		ctx = WithServiceName(ctx, serviceName)
-	}
-
-	// Generate or use existing UUID
-	if config.TransactionID == "" {
-		ctx = WithNewUUID(ctx)
-	} else {
-		ctx = WithUUID(ctx, config.TransactionID)
-		ctx = WithTransactionID(ctx, config.TransactionID)
-	}
-
-	// Set trace ID if provided
-	if config.TraceID != "" {
-		ctx = WithTraceID(ctx, config.TraceID)
-	}
-
-	// Set start time for execution time tracking
-	ctx = WithStartTime(ctx, TimestampWIB())
-
-	// Set default level if not provided
-	level := config.Level
-	if level == "" {
-		level = "INFO"
-	}
-
-	// Set default message if not provided
-	message := config.Message
-	if message == "" {
-		message = "Request started"
-	}
-
-	// Read request body if needed (optional)
-	body := config.Body
-	if body == "" && r != nil && r.Body != nil {
-		// Try to read body (but don't consume it)
-		bodyBytes, err := io.ReadAll(r.Body)
-		if err == nil && len(bodyBytes) > 0 {
-			body = string(bodyBytes)
-			// Restore body for further use
-			r.Body = io.NopCloser(strings.NewReader(body))
+	// Baca maksimal maxLoggedBodyBytes, lalu kembalikan body utuh untuk handler.
+	if config.LogRequestBody && config.Body == "" && r != nil && r.Body != nil {
+		head, err := io.ReadAll(io.LimitReader(r.Body, int64(l.bodyCaptureLimit())+1))
+		// Body kosong: r.Body tidak disentuh, supaya http.NoBody tetap (kalau diganti, request keluar jadi chunked).
+		if len(head) > 0 {
+			if err == nil {
+				config.Body = l.bodyForLog(head)
+			}
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(head), r.Body), r.Body}
 		}
 	}
 
-	// Log START event
-	l.LogStart(ctx, level, message, body)
+	return l.Start(ctx, config)
+}
 
-	return ctx
+// truncateBody memotong body ke maxLoggedBodyBytes dengan penanda.
+func truncateBody(b []byte) string {
+	if len(b) > maxLoggedBodyBytes {
+		// Sisa karakter multi-byte yang terpotong dibuang oleh escapeControl saat ditulis.
+		return string(b[:maxLoggedBodyBytes]) + "...(truncated)"
+	}
+	return string(b)
 }
 
 // getValueFromContext extracts a string value from context
@@ -397,7 +368,7 @@ func getStartTimeFromContext(ctx context.Context) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// NewLogger creates a new logger instance with config
+// StartLogger creates a new logger instance with config
 // If config is nil, uses default config (console only)
 func StartLogger(config *LoggerConfig) (*Logger, error) {
 	// Default config
@@ -405,6 +376,14 @@ func StartLogger(config *LoggerConfig) (*Logger, error) {
 		config = &LoggerConfig{
 			Type: LogTypeConsole,
 		}
+	}
+
+	// Type tidak peka huruf besar/kecil; nilai tak dikenal ditolak (dulu diam-diam mematikan semua output).
+	config.Type = LogType(strings.ToLower(string(config.Type)))
+	switch config.Type {
+	case "", LogTypeConsole, LogTypeFile, LogTypeAll:
+	default:
+		return nil, fmt.Errorf("unknown Type %q (want \"console\", \"file\" or \"all\")", config.Type)
 	}
 
 	// Set default type if empty
@@ -424,6 +403,15 @@ func StartLogger(config *LoggerConfig) (*Logger, error) {
 	enableConsole := config.Type == LogTypeConsole || config.Type == LogTypeAll
 	enableFile := config.Type == LogTypeFile || config.Type == LogTypeAll
 
+	minRank := 0
+	if config.MinLevel != "" {
+		rank, ok := levelRank[strings.ToUpper(config.MinLevel)]
+		if !ok {
+			return nil, fmt.Errorf("unknown MinLevel %q", config.MinLevel)
+		}
+		minRank = rank
+	}
+
 	// Set buffer size (default: 1000)
 	bufferSize := config.BufferSize
 	if bufferSize <= 0 {
@@ -431,27 +419,29 @@ func StartLogger(config *LoggerConfig) (*Logger, error) {
 	}
 
 	logger := &Logger{
-		errorLog:           log.New(os.Stderr, "", 0),
-		warningLog:         log.New(os.Stdout, "", 0),
-		successLog:         log.New(os.Stdout, "", 0),
-		infoLog:            log.New(os.Stdout, "", 0),
 		useFile:            false,
 		enableConsole:      enableConsole,
 		defaultServiceName: config.ServiceName,
+		minRank:            minRank,
+		maskJSONKeys:       parseMaskJSONKeys(config.MaskJSONKeys),
 		hostname:           getHostname(),
 		ipAddress:          getLocalIP(),
 		logChan:            make(chan *logMessage, bufferSize), // Buffered channel with configurable capacity
 		closed:             make(chan struct{}),
+		stdout:             bufio.NewWriter(os.Stdout),
+		stderr:             bufio.NewWriter(os.Stderr),
 	}
 
 	// Setup file logging if enabled
 	// File akan ditulis tanpa warna (plain text)
 	if enableFile && config.LogFile != "" {
-		file, err := os.OpenFile(config.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+		file, err := os.OpenFile(config.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0640)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open log file: %w", err)
 		}
 		logger.file = file
+		logger.fileBuf = bufio.NewWriter(file)
+		logger.logFile = config.LogFile
 		logger.useFile = true
 		// File akan ditulis tanpa ANSI color codes (plain text)
 	}
@@ -465,23 +455,23 @@ func StartLogger(config *LoggerConfig) (*Logger, error) {
 
 // NewLoggerSimple creates a logger with just a file path (backward compatibility)
 func NewLoggerSimple(logFile string) (*Logger, error) {
-	if logFile == "" {
-		config := &LoggerConfig{
-			Type: LogTypeConsole,
-		}
-		return StartLogger(config)
-	}
-	config := &LoggerConfig{
-		LogFile: logFile,
-		Type:    LogTypeAll, // Console + File
-	}
-	return StartLogger(config)
+	// StartLogger otomatis: LogFile diisi -> console + file, kosong -> console saja.
+	return StartLogger(&LoggerConfig{LogFile: logFile})
+}
+
+// enabled: false bila level di bawah MinLevel. Level custom (tak dikenal) selalu dicetak.
+// Dicek sebelum runtime.Caller/UUID supaya log yang dibuang tidak memakan CPU.
+// level sudah huruf besar (konstanta, atau dinormalisasi di LogWithMandatoryFields).
+func (l *Logger) enabled(level string) bool {
+	rank, ok := levelRank[level]
+	return !ok || rank >= l.minRank
 }
 
 // tryEnqueue sends msg to the async worker. Returns false if the logger is
-// shutting down, the channel is full (message dropped), or l/msg is nil.
-// shutdownMu prevents enqueue after isShutdown while Close drains the worker.
-func (l *Logger) tryEnqueue(msg *logMessage, dropHint string) bool {
+// shutting down, the channel is full (message dropped and counted), or l/msg is nil.
+// shutdownMu prevents enqueue after isShutdown while Close drains the worker;
+// tidak ada I/O di dalam kunci supaya pemanggil tidak antre saat overload.
+func (l *Logger) tryEnqueue(msg *logMessage) bool {
 	if l == nil || msg == nil {
 		return false
 	}
@@ -494,10 +484,15 @@ func (l *Logger) tryEnqueue(msg *logMessage, dropHint string) bool {
 	case l.logChan <- msg:
 		return true
 	default:
-		if dropHint != "" {
-			fmt.Fprintf(os.Stderr, "[LOGGER ERROR] Log channel is full, dropping message: %s\n", dropHint)
-		}
+		l.dropped.Add(1)
 		return false
+	}
+}
+
+// reportDropped mencetak jumlah pesan yang dibuang sejak laporan terakhir (satu baris, bukan per pesan).
+func (l *Logger) reportDropped() {
+	if n := l.dropped.Swap(0); n > 0 {
+		fmt.Fprintf(os.Stderr, "[LOGGER ERROR] log channel full, dropped %d messages\n", n)
 	}
 }
 
@@ -511,29 +506,20 @@ func (l *Logger) worker() {
 	for {
 		select {
 		case msg := <-l.logChan:
-			if msg == nil {
-				// Channel closed, flush remaining messages
-				for {
-					select {
-					case remainingMsg := <-l.logChan:
-						if remainingMsg != nil {
-							l.writeLog(remainingMsg)
-						}
-					default:
-						return
-					}
-				}
-			}
 			l.writeLog(msg)
+			// Tulis ke disk/console hanya saat antrean kosong: satu syscall untuk banyak baris saat ramai,
+			// tetap langsung terlihat saat sepi.
+			if len(l.logChan) == 0 {
+				l.flush()
+			}
 		case <-l.closed:
 			// Flush remaining messages
 			for {
 				select {
 				case msg := <-l.logChan:
-					if msg != nil {
-						l.writeLog(msg)
-					}
+					l.writeLog(msg)
 				default:
+					l.flush()
 					return
 				}
 			}
@@ -649,7 +635,7 @@ func colorizeMandatoryConsole(line, level string) string {
 	return b.String()
 }
 
-// standardLogTimeLayout dipakai formatMessage / buildStandardLogParts (satu sumber).
+// standardLogTimeLayout dipakai buildStandardLogParts dan LogWithMandatoryFields (satu sumber).
 const standardLogTimeLayout = "2006-01-02 15:04:05.000"
 
 // standardLogParts menyimpan field log standar tanpa parse string (aman untuk pesan berisi "] [").
@@ -662,18 +648,27 @@ type standardLogParts struct {
 	messageBody string // sisa baris setelah kurung kelima + spasi
 }
 
-func (l *Logger) buildStandardLogParts(level string, uuid string, message string, file string, line int, function string, args ...interface{}) standardLogParts {
+func (l *Logger) buildStandardLogParts(at time.Time, level, uuid, body, file string, line int, function string) standardLogParts {
 	if l == nil {
 		return standardLogParts{}
 	}
 	return standardLogParts{
-		timestamp:   TimestampWIB().Format(standardLogTimeLayout),
+		timestamp:   at.Format(standardLogTimeLayout),
 		level:       level,
-		uuid:        uuid,
+		uuid:        fieldPipeEscaper.Replace(escapeControl(uuid)), // bisa dari input luar via WithUUID
 		hostAtIP:    l.hostname + "@" + l.ipAddress,
 		caller:      fmt.Sprintf("%s:%d:%s", file, line, function),
-		messageBody: fmt.Sprintf(message, args...),
+		messageBody: fieldPipeEscaper.Replace(escapeControl(body)),
 	}
+}
+
+// formatBody: tanpa args pesan dipakai apa adanya, jadi "100%" tidak jadi "100%!(NOVERB)".
+func formatBody(message string, args []interface{}) string {
+	if len(args) == 0 {
+		return message
+	}
+	// Struct bertag `sysmask` di-mask sebelum diformat (lihat mask.go).
+	return fmt.Sprintf(message, maskArgs(args)...)
 }
 
 func (p standardLogParts) plainLine() string {
@@ -730,7 +725,7 @@ func (p standardLogParts) consoleColoredLine() string {
 
 	writeSep()
 	b.WriteString(ansiCyan)
-	b.WriteString("Caller: ")
+	b.WriteString("Function: ")
 	b.WriteString(p.caller)
 	b.WriteString(ansiReset)
 
@@ -745,11 +740,116 @@ func (p standardLogParts) consoleColoredLine() string {
 	return b.String()
 }
 
+// escapeControl mencegah log injection: satu entri log selalu satu baris, tanpa karakter
+// kontrol (ESC, backspace, dll.) dan selalu UTF-8 valid (byte rusak/biner dibuang).
+// \n dan \r jadi teks `\n` `\r`; kontrol lain jadi `\xNN` (atau `\uNNNN` di atas 0xff); tab dibiarkan.
+func escapeControl(s string) string {
+	s = strings.ToValidUTF8(s, "")
+	if !strings.ContainsFunc(s, isControl) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for _, c := range s {
+		switch {
+		case c == '\n':
+			b.WriteString(`\n`)
+		case c == '\r':
+			b.WriteString(`\r`)
+		case isControl(c) && c <= 0xff:
+			fmt.Fprintf(&b, `\x%02x`, c)
+		case isControl(c):
+			fmt.Fprintf(&b, `\u%04x`, c)
+		default:
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}
+
+// isControl: C0, DEL, C1 (mis. U+009B = CSI di xterm), dan bidi control (mis. U+202E membalik teks).
+func isControl(c rune) bool {
+	return (unicode.IsControl(c) && c != '\t') || unicode.Is(unicode.Bidi_Control, c)
+}
+
+// writeLine menulis satu baris utuh ke buffer. Bila sisa buffer tidak cukup, buffer di-flush dulu,
+// supaya satu baris tidak pernah terpotong di dua write (penulis lain di stdout/file yang sama,
+// mis. log.Println atau proses lain, tidak bisa menyisip di tengah baris).
+// Baris lebih besar dari buffer ditulis bufio langsung dalam satu write karena buffer kosong.
+func writeLine(w *bufio.Writer, s string) error {
+	line := append(make([]byte, 0, len(s)+1), s...)
+	line = append(line, '\n')
+	if w.Buffered() > 0 && w.Available() < len(line) {
+		if err := w.Flush(); err != nil {
+			return err
+		}
+	}
+	// Satu Write([]byte) berisi baris+newline: bila lebih besar dari buffer (yang kini kosong),
+	// bufio menulisnya langsung dalam satu write. WriteString tidak menjamin ini.
+	_, err := w.Write(line)
+	return err
+}
+
+// flush menulis isi buffer console dan file. Dipanggil worker saat antrean kosong, dan oleh Close.
+func (l *Logger) flush() {
+	_ = l.stdout.Flush()
+	_ = l.stderr.Flush()
+	l.fileMu.Lock()
+	var err error
+	if l.fileBuf != nil {
+		if err = l.fileBuf.Flush(); err != nil {
+			l.fileBuf.Reset(l.file) // buang baris yang gagal (mis. disk penuh) supaya buffer tidak macet
+		}
+	}
+	l.fileMu.Unlock()
+	if l.useFile {
+		l.noteFileWrite(err)
+	}
+}
+
+// noteFileWrite melaporkan error tulis file sekali per jenis error (mis. disk penuh),
+// lalu satu baris saat penulisan pulih, supaya stderr tidak banjir satu baris per log.
+func (l *Logger) noteFileWrite(err error) {
+	switch {
+	case err != nil && err.Error() != l.lastFileErr:
+		l.lastFileErr = err.Error()
+		fmt.Fprintf(os.Stderr, "[LOGGER ERROR] failed to write log file: %v (further identical errors suppressed)\n", err)
+	case err == nil && l.lastFileErr != "":
+		l.lastFileErr = ""
+		fmt.Fprintln(os.Stderr, "[LOGGER] log file writes recovered")
+	}
+}
+
+// Reopen membuka ulang file log di path yang sama. Panggil setelah logrotate memindahkan
+// file (mis. dari handler SIGHUP); tanpa ini logger terus menulis ke file lama.
+// Tidak berbuat apa-apa bila logger tidak menulis ke file.
+func (l *Logger) Reopen() error {
+	if l == nil || !l.useFile {
+		return nil
+	}
+	f, err := os.OpenFile(l.logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0640)
+	if err != nil {
+		return fmt.Errorf("failed to reopen log file: %w", err)
+	}
+	l.fileMu.Lock()
+	old := l.file
+	if old == nil { // sudah Close: jangan hidupkan lagi file yang tidak akan pernah ditutup
+		l.fileMu.Unlock()
+		return f.Close()
+	}
+	_ = l.fileBuf.Flush() // baris yang sudah di buffer masuk ke file lama
+	l.file = f
+	l.fileBuf.Reset(f)
+	l.fileMu.Unlock()
+	return old.Close()
+}
+
 // writeLog writes the log message to console and/or file
 func (l *Logger) writeLog(msg *logMessage) {
 	if msg == nil {
 		return
 	}
+	l.reportDropped()
 	var formatted string
 	var stdParts *standardLogParts
 
@@ -758,16 +858,18 @@ func (l *Logger) writeLog(msg *logMessage) {
 	} else if msg.entry != nil {
 		formatted = l.formatMandatoryMessage(*msg.entry)
 	} else {
-		p := l.buildStandardLogParts(msg.level, msg.uuid, msg.message, msg.file, msg.line, msg.function, msg.args...)
+		p := l.buildStandardLogParts(msg.time, msg.level, msg.uuid, msg.body, msg.file, msg.line, msg.function)
 		formatted = p.plainLine()
 		stdParts = &p
 	}
 
+	formatted = escapeControl(formatted)
+
 	// Konsol: warna; log standar pakai part yang sama dengan plainLine (tanpa regex / parse).
 	if l.enableConsole {
-		out := os.Stdout
+		out := l.stdout
 		if msg.level == "ERROR" || msg.level == "FATAL" {
-			out = os.Stderr
+			out = l.stderr
 		}
 		var consoleLine string
 		if msg.formatted != "" || msg.entry != nil {
@@ -775,12 +877,22 @@ func (l *Logger) writeLog(msg *logMessage) {
 		} else {
 			consoleLine = stdParts.consoleColoredLine()
 		}
-		fmt.Fprintln(out, consoleLine)
+		_ = writeLine(out, consoleLine)
 	}
 
 	// Write to file if enabled (TANPA WARNA - plain text)
-	if l.useFile && l.file != nil {
-		fmt.Fprintln(l.file, formatted) // Plain text, no color codes
+	if l.useFile {
+		l.fileMu.Lock()
+		var err error
+		if l.fileBuf != nil {
+			if err = writeLine(l.fileBuf, formatted); err != nil { // Plain text, no color codes
+				l.fileBuf.Reset(l.file) // error bufio menempel selamanya; reset supaya bisa pulih
+			}
+		}
+		l.fileMu.Unlock()
+		if err != nil {
+			l.noteFileWrite(err)
+		}
 	}
 }
 
@@ -813,10 +925,16 @@ func (l *Logger) Close() error {
 			}
 		}
 	drained:
+		l.reportDropped()
+		l.flush()
 
+		l.fileMu.Lock()
 		if l.file != nil {
 			err = l.file.Close()
+			l.file = nil
+			l.fileBuf = nil
 		}
+		l.fileMu.Unlock()
 	})
 
 	return err
@@ -835,6 +953,10 @@ func getCallerInfo(skip int) (file string, line int, function string) {
 	fn := runtime.FuncForPC(pc)
 	if fn != nil {
 		function = fn.Name()
+		// Fungsi generic: "pkg.F[...]" — isi kurung juga bertitik, jadi buang dulu mulai '['.
+		if i := strings.IndexByte(function, '['); i >= 0 {
+			function = function[:i]
+		}
 		// Remove package path, keep only function name
 		// Example: github.com/user/package.functionName -> functionName
 		parts := strings.Split(function, ".")
@@ -848,20 +970,18 @@ func getCallerInfo(skip int) (file string, line int, function string) {
 	return file, line, function
 }
 
-// formatMessage formats the log message with timestamp, level, location, IP, hostname, and UUID
-// file, line, and function are captured at the call site (not in worker goroutine)
-func (l *Logger) formatMessage(level string, uuid string, message string, file string, line int, function string, args ...interface{}) string {
-	if l == nil {
-		return ""
-	}
-	return l.buildStandardLogParts(level, uuid, message, file, line, function, args...).plainLine()
-}
+// fieldPipeEscaper: "|" -> `\|` untuk nilai dari luar di semua baris log (standar & mandatory),
+// supaya input tidak bisa memalsukan field bagi parser yang memisah baris dengan " | ".
+var fieldPipeEscaper = strings.NewReplacer("|", `\|`)
 
 // formatMandatoryMessage formats the log message with all mandatory fields in a readable format
-func (l *Logger) formatMandatoryMessage(entry LogEntry) string {
+func (l *Logger) formatMandatoryMessage(entry logEntry) string {
 	if l == nil {
 		return ""
 	}
+	// Nilai bisa dari user (body, pesan, path URL): "|" di-escape supaya tidak bisa memalsukan
+	// field baru bagi parser yang memisah baris dengan " | ".
+	esc := fieldPipeEscaper.Replace
 	var parts []string
 
 	parts = append(parts, fmt.Sprintf("[%s]", entry.Timestamp))
@@ -873,30 +993,30 @@ func (l *Logger) formatMandatoryMessage(entry LogEntry) string {
 
 	// Service information
 	if entry.ServiceName != "unknown" {
-		parts = append(parts, fmt.Sprintf("Service: %s", entry.ServiceName))
+		parts = append(parts, fmt.Sprintf("Service: %s", esc(entry.ServiceName)))
 	}
 
 	// Method and Routing/Endpoint - make it clear and prominent
 	if entry.MethodType != "unknown" && entry.Endpoint != "unknown" {
 		// Format: METHOD /route/path (more readable)
-		parts = append(parts, fmt.Sprintf("[%s] %s", entry.MethodType, entry.Endpoint))
+		parts = append(parts, fmt.Sprintf("[%s] %s", esc(entry.MethodType), esc(entry.Endpoint)))
 	} else if entry.MethodType != "unknown" {
-		parts = append(parts, fmt.Sprintf("Method: %s", entry.MethodType))
+		parts = append(parts, fmt.Sprintf("Method: %s", esc(entry.MethodType)))
 	} else if entry.Endpoint != "unknown" {
-		parts = append(parts, fmt.Sprintf("Route: %s", entry.Endpoint))
+		parts = append(parts, fmt.Sprintf("Route: %s", esc(entry.Endpoint)))
 	}
 
 	// IDs
 	if entry.TransactionID != "" {
-		parts = append(parts, fmt.Sprintf("TxnID: %s", entry.TransactionID))
+		parts = append(parts, fmt.Sprintf("TxnID: %s", esc(entry.TransactionID)))
 	}
 
 	if entry.TraceID != "" && entry.TraceID != entry.TransactionID {
-		parts = append(parts, fmt.Sprintf("TraceID: %s", entry.TraceID))
+		parts = append(parts, fmt.Sprintf("TraceID: %s", esc(entry.TraceID)))
 	}
 
 	// Execution time
-	if entry.ExecutionTime != "0ms" && entry.ExecutionTime != "" {
+	if entry.ExecutionTime != "" {
 		parts = append(parts, fmt.Sprintf("Duration: %s", entry.ExecutionTime))
 	}
 
@@ -905,187 +1025,93 @@ func (l *Logger) formatMandatoryMessage(entry LogEntry) string {
 
 	// Body (if present)
 	if entry.Body != "" {
-		parts = append(parts, fmt.Sprintf("Body: %s", entry.Body))
+		parts = append(parts, fmt.Sprintf("Body: %s", esc(entry.Body)))
 	}
 
 	// Message
-	parts = append(parts, fmt.Sprintf("→ %s", entry.Message))
+	parts = append(parts, fmt.Sprintf("→ %s", esc(entry.Message)))
 
 	return strings.Join(parts, " | ")
 }
 
-// writeToBoth sends log message to async channel (non-blocking)
-func (l *Logger) writeToBoth(level string, uuid string, message string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	// Get caller information (skip 3 levels: writeToBoth -> Error/Warning/etc -> user code)
-	file, line, function := getCallerInfo(3)
-
-	// Create log message with caller info
-	msg := &logMessage{
-		level:    level,
-		uuid:     uuid,
-		message:  message,
-		args:     args,
-		file:     file,
-		line:     line,
-		function: function,
-	}
-
-	_ = l.tryEnqueue(msg, message)
-}
-
 // Error logs an error message
 func (l *Logger) Error(message string, args ...interface{}) {
-	l.writeToBoth("ERROR", generateUUID(), message, args...)
+	l.enqueueFormattedCtx(context.Background(), "ERROR", message, args...)
 }
 
 // Warning logs a warning message
 func (l *Logger) Warning(message string, args ...interface{}) {
-	l.writeToBoth("WARNING", generateUUID(), message, args...)
+	l.enqueueFormattedCtx(context.Background(), "WARNING", message, args...)
 }
 
 // Success logs a success message
 func (l *Logger) Success(message string, args ...interface{}) {
-	l.writeToBoth("SUCCESS", generateUUID(), message, args...)
+	l.enqueueFormattedCtx(context.Background(), "SUCCESS", message, args...)
 }
 
 // Info logs an info message
 func (l *Logger) Info(message string, args ...interface{}) {
-	l.writeToBoth("INFO", generateUUID(), message, args...)
+	l.enqueueFormattedCtx(context.Background(), "INFO", message, args...)
 }
 
 // Errorf logs a formatted error message
 func (l *Logger) Errorf(format string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	// Get caller information (skip 2 levels: Errorf -> user code)
-	file, line, function := getCallerInfo(2)
-	msg := &logMessage{
-		level:    "ERROR",
-		uuid:     generateUUID(),
-		message:  format,
-		args:     args,
-		file:     file,
-		line:     line,
-		function: function,
-	}
-	_ = l.tryEnqueue(msg, format)
+	l.enqueueFormattedCtx(context.Background(), "ERROR", format, args...)
 }
 
 // Warningf logs a formatted warning message
 func (l *Logger) Warningf(format string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	// Get caller information (skip 2 levels: Warningf -> user code)
-	file, line, function := getCallerInfo(2)
-	msg := &logMessage{
-		level:    "WARNING",
-		uuid:     generateUUID(),
-		message:  format,
-		args:     args,
-		file:     file,
-		line:     line,
-		function: function,
-	}
-	_ = l.tryEnqueue(msg, format)
+	l.enqueueFormattedCtx(context.Background(), "WARNING", format, args...)
 }
 
 // Successf logs a formatted success message
 func (l *Logger) Successf(format string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	// Get caller information (skip 2 levels: Successf -> user code)
-	file, line, function := getCallerInfo(2)
-	msg := &logMessage{
-		level:    "SUCCESS",
-		uuid:     generateUUID(),
-		message:  format,
-		args:     args,
-		file:     file,
-		line:     line,
-		function: function,
-	}
-	_ = l.tryEnqueue(msg, format)
+	l.enqueueFormattedCtx(context.Background(), "SUCCESS", format, args...)
 }
 
 // Infof logs a formatted info message
 func (l *Logger) Infof(format string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	// Get caller information (skip 2 levels: Infof -> user code)
-	file, line, function := getCallerInfo(2)
-	msg := &logMessage{
-		level:    "INFO",
-		uuid:     generateUUID(),
-		message:  format,
-		args:     args,
-		file:     file,
-		line:     line,
-		function: function,
-	}
-	_ = l.tryEnqueue(msg, format)
+	l.enqueueFormattedCtx(context.Background(), "INFO", format, args...)
 }
 
 // ErrorCtx logs an error message with context
 func (l *Logger) ErrorCtx(ctx context.Context, message string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	uuid := getUUIDFromContext(ctx)
-	l.writeToBoth("ERROR", uuid, message, args...)
+	l.enqueueFormattedCtx(ctx, "ERROR", message, args...)
 }
 
 // WarningCtx logs a warning message with context
 func (l *Logger) WarningCtx(ctx context.Context, message string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	uuid := getUUIDFromContext(ctx)
-	l.writeToBoth("WARNING", uuid, message, args...)
+	l.enqueueFormattedCtx(ctx, "WARNING", message, args...)
 }
 
 // SuccessCtx logs a success message with context
 func (l *Logger) SuccessCtx(ctx context.Context, message string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	uuid := getUUIDFromContext(ctx)
-	l.writeToBoth("SUCCESS", uuid, message, args...)
+	l.enqueueFormattedCtx(ctx, "SUCCESS", message, args...)
 }
 
 // InfoCtx logs an info message with context
 func (l *Logger) InfoCtx(ctx context.Context, message string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	uuid := getUUIDFromContext(ctx)
-	l.writeToBoth("INFO", uuid, message, args...)
+	l.enqueueFormattedCtx(ctx, "INFO", message, args...)
 }
 
-// enqueueFormattedCtx mengirim log printf-style dengan UUID dari context.
-// Caller file:line diambil dari pemanggil *fCtx (bukan dari modul ini):
-// stack user -> TracefCtx -> enqueueFormattedCtx -> getCallerInfo, maka skip=3.
+// enqueueFormattedCtx adalah satu-satunya jalur masuk log biasa (semua method X, Xf, XCtx, XfCtx).
+// UUID dari ctx; ctx tanpa UUID = UUID baru. Level dicek dulu supaya log yang dibuang tidak membuat UUID.
+// Stack: user -> Info/Infof/InfoCtx/... -> enqueueFormattedCtx -> getCallerInfo, maka skip=3.
 func (l *Logger) enqueueFormattedCtx(ctx context.Context, level, format string, args ...interface{}) {
-	if l == nil {
+	if l == nil || !l.enabled(level) {
 		return
 	}
 	file, line, function := getCallerInfo(3)
 	msg := &logMessage{
 		level:    level,
 		uuid:     getUUIDFromContext(ctx),
-		message:  format,
-		args:     args,
+		body:     formatBody(format, args),
+		time:     TimestampWIB(),
 		file:     file,
 		line:     line,
 		function: function,
 	}
-	_ = l.tryEnqueue(msg, format)
+	_ = l.tryEnqueue(msg)
 }
 
 // ErrorfCtx logs a formatted error message with context
@@ -1108,47 +1134,21 @@ func (l *Logger) InfofCtx(ctx context.Context, format string, args ...interface{
 	l.enqueueFormattedCtx(ctx, "INFO", format, args...)
 }
 
-// sendFormatted mengirim log message yang sudah ada level + format-nya ke async channel.
-// Dipakai oleh varian *f (Tracef/Debugf/Fatalf) untuk menghindari duplikasi boilerplate.
-// callerSkip = jumlah frame yang harus dilewati runtime.Caller agar caller info menunjuk ke
-// kode user (umumnya 2: sendFormatted -> Levelf -> user).
-func (l *Logger) sendFormatted(level, format string, callerSkip int, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	file, line, function := getCallerInfo(callerSkip)
-	msg := &logMessage{
-		level:    level,
-		uuid:     generateUUID(),
-		message:  format,
-		args:     args,
-		file:     file,
-		line:     line,
-		function: function,
-	}
-	_ = l.tryEnqueue(msg, format)
-}
-
 // ========== TRACE ==========
 
 // Trace logs a trace message (lowest verbosity, untuk diagnostik mendetail)
 func (l *Logger) Trace(message string, args ...interface{}) {
-	l.writeToBoth("TRACE", generateUUID(), message, args...)
+	l.enqueueFormattedCtx(context.Background(), "TRACE", message, args...)
 }
 
 // Tracef logs a formatted trace message
 func (l *Logger) Tracef(format string, args ...interface{}) {
-	// skip 2: Tracef -> user
-	l.sendFormatted("TRACE", format, 2, args...)
+	l.enqueueFormattedCtx(context.Background(), "TRACE", format, args...)
 }
 
 // TraceCtx logs a trace message with context
 func (l *Logger) TraceCtx(ctx context.Context, message string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	uuid := getUUIDFromContext(ctx)
-	l.writeToBoth("TRACE", uuid, message, args...)
+	l.enqueueFormattedCtx(ctx, "TRACE", message, args...)
 }
 
 // TracefCtx logs a formatted trace message with context
@@ -1160,21 +1160,17 @@ func (l *Logger) TracefCtx(ctx context.Context, format string, args ...interface
 
 // Debug logs a debug message (verbose, untuk pengembangan)
 func (l *Logger) Debug(message string, args ...interface{}) {
-	l.writeToBoth("DEBUG", generateUUID(), message, args...)
+	l.enqueueFormattedCtx(context.Background(), "DEBUG", message, args...)
 }
 
 // Debugf logs a formatted debug message
 func (l *Logger) Debugf(format string, args ...interface{}) {
-	l.sendFormatted("DEBUG", format, 2, args...)
+	l.enqueueFormattedCtx(context.Background(), "DEBUG", format, args...)
 }
 
 // DebugCtx logs a debug message with context
 func (l *Logger) DebugCtx(ctx context.Context, message string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	uuid := getUUIDFromContext(ctx)
-	l.writeToBoth("DEBUG", uuid, message, args...)
+	l.enqueueFormattedCtx(ctx, "DEBUG", message, args...)
 }
 
 // DebugfCtx logs a formatted debug message with context
@@ -1189,21 +1185,17 @@ func (l *Logger) DebugfCtx(ctx context.Context, format string, args ...interface
 
 // Fatal logs a fatal message (severitas tertinggi)
 func (l *Logger) Fatal(message string, args ...interface{}) {
-	l.writeToBoth("FATAL", generateUUID(), message, args...)
+	l.enqueueFormattedCtx(context.Background(), "FATAL", message, args...)
 }
 
 // Fatalf logs a formatted fatal message
 func (l *Logger) Fatalf(format string, args ...interface{}) {
-	l.sendFormatted("FATAL", format, 2, args...)
+	l.enqueueFormattedCtx(context.Background(), "FATAL", format, args...)
 }
 
 // FatalCtx logs a fatal message with context
 func (l *Logger) FatalCtx(ctx context.Context, message string, args ...interface{}) {
-	if l == nil {
-		return
-	}
-	uuid := getUUIDFromContext(ctx)
-	l.writeToBoth("FATAL", uuid, message, args...)
+	l.enqueueFormattedCtx(ctx, "FATAL", message, args...)
 }
 
 // FatalfCtx logs a formatted fatal message with context
@@ -1213,27 +1205,32 @@ func (l *Logger) FatalfCtx(ctx context.Context, format string, args ...interface
 
 // LogWithMandatoryFields logs with all mandatory fields
 func (l *Logger) LogWithMandatoryFields(ctx context.Context, level string, flag LogFlag, message string, body string) {
-	if l == nil {
+	// Satu bentuk level (huruf besar) untuk filter, warna, dan stderr.
+	level = strings.ToUpper(level)
+	if l == nil || !l.enabled(level) {
 		return
 	}
 	now := TimestampWIB()
-	timestamp := now.Format("2006-01-02 15:04:05.000")
+	timestamp := now.Format(standardLogTimeLayout)
 
 	// Extract all values from context
-	transactionID := getValueFromContext(ctx, TransactionIDKey, getUUIDFromContext(ctx))
-	traceID := getValueFromContext(ctx, TraceIDKey, getUUIDFromContext(ctx))
+	id := getUUIDFromContext(ctx) // sekali: TxnID dan TraceID fallback harus sama
+	transactionID := getValueFromContext(ctx, TransactionIDKey, id)
+	traceID := getValueFromContext(ctx, TraceIDKey, id)
 	serviceName := getValueFromContext(ctx, ServiceNameKey, "unknown")
 	endpoint := getValueFromContext(ctx, EndpointKey, "unknown")
 	methodType := getValueFromContext(ctx, MethodKey, "unknown")
 
 	// Calculate execution time if start time exists
-	executionTime := "0ms"
-	if startTime, ok := getStartTimeFromContext(ctx); ok {
-		duration := now.Sub(startTime)
-		executionTime = fmt.Sprintf("%dms", duration.Milliseconds())
+	// Durasi presisi mikrodetik (satuan tetap ms) supaya request < 1 ms tetap punya Duration.
+	// Event START tidak diberi durasi (selalu ~0).
+	executionTime := ""
+	if startTime, ok := getStartTimeFromContext(ctx); ok && flag != FlagStart {
+		// time.Since memakai jam monotonik (start dari time.Now()), jadi koreksi NTP tidak bikin durasi minus.
+		executionTime = fmt.Sprintf("%.3fms", float64(time.Since(startTime).Microseconds())/1000)
 	}
 
-	entry := LogEntry{
+	entry := logEntry{
 		Timestamp:     timestamp,
 		LogLevel:      level,
 		TransactionID: transactionID,
@@ -1256,7 +1253,7 @@ func (l *Logger) LogWithMandatoryFields(ctx context.Context, level string, flag 
 			entry:     &entry,
 			formatted: formatted,
 		}
-		_ = l.tryEnqueue(msg, formatted)
+		_ = l.tryEnqueue(msg)
 	}
 }
 
@@ -1318,7 +1315,8 @@ func (l *Logger) Start(ctx context.Context, config StartConfig) context.Context 
 	}
 
 	// Set start time for execution time tracking
-	ctx = WithStartTime(ctx, TimestampWIB())
+	// time.Now(), bukan TimestampWIB(): .In(loc) membuang jam monotonik yang dibutuhkan untuk durasi.
+	ctx = WithStartTime(ctx, time.Now())
 
 	// Set default level if not provided
 	level := config.Level
