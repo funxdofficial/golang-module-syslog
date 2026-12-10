@@ -43,5 +43,8 @@ func main() {
 		SkipPaths:   []string{"/health"}, // Skip health check
 	}
 
-	http.ListenAndServe(":8080", appLogger.StandardHTTPMiddleware(middlewareConfig)(mux))
+	// Error start (mis. port sudah dipakai) dicatat; tanpa ini program keluar diam-diam.
+	if err := http.ListenAndServe(":8080", appLogger.StandardHTTPMiddleware(middlewareConfig)(mux)); err != nil {
+		appLogger.Error("server stopped: %v", err)
+	}
 }

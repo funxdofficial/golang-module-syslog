@@ -34,3 +34,12 @@ go.work.sum
 
 # log file
 *.log
+# Build output
+/echo_example
+/gin_example
+/standard_http_example
+/syslog-demo
+/examples/demo/demo
+
+# Vendored deps (library: consumers resolve via go.mod)
+vendor/

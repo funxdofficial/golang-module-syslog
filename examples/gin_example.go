@@ -42,10 +42,6 @@ func (r *GinRequestInfo) Body() string {
 	return ""
 }
 
-func (r *GinRequestInfo) Header(key string) string {
-	return r.c.GetHeader(key)
-}
-
 func (r *GinRequestInfo) Context() context.Context {
 	return r.c.Request.Context()
 }
@@ -69,13 +65,8 @@ func GinMiddleware() gin.HandlerFunc {
 		// Process request
 		c.Next()
 
-		// Stop logging
-		level := "SUCCESS"
-		if c.Writer.Status() >= 400 {
-			level = "ERROR"
-		} else if c.Writer.Status() >= 300 {
-			level = "WARNING"
-		}
+		// Stop logging (aturan status -> level sama dengan StandardHTTPMiddleware)
+		level := logger.LevelFromStatusCode(c.Writer.Status())
 
 		log.Stop(ctx, level, "Request completed", "")
 	}
@@ -84,8 +75,10 @@ func GinMiddleware() gin.HandlerFunc {
 func main() {
 	defer log.Close()
 
-	r := gin.Default()
-	r.Use(GinMiddleware())
+	// Recovery di DALAM middleware logger: panic jadi 500 lalu kembali normal, sehingga STOP tetap tercatat.
+	// (gin.Default() memasang Recovery paling luar, jadi STOP terlewat saat handler panic.)
+	r := gin.New()
+	r.Use(GinMiddleware(), gin.Recovery())
 
 	r.GET("/users", func(c *gin.Context) {
 		log.InfoCtx(c.Request.Context(), "Getting users")
@@ -97,5 +90,8 @@ func main() {
 		c.JSON(201, gin.H{"message": "User created"})
 	})
 
-	r.Run(":8080")
+	// Error start (mis. port sudah dipakai) dicatat; tanpa ini program keluar diam-diam.
+	if err := r.Run(":8080"); err != nil {
+		log.Error("server stopped: %v", err)
+	}
 }
