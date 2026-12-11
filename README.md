@@ -404,6 +404,52 @@ masked := appLogger.MaskJSON(rawBody) // untuk string JSON milikmu sendiri
 - Hasilnya JSON ringkas dengan key terurut abjad (urutan asli tidak dipertahankan).
 - Body yang kamu isi sendiri di `StartConfig.Body` / `Stop` tidak di-mask otomatis: lewatkan dulu ke `MaskJSON` atau pakai `logger.Mask`.
 
+## Tracing Jaeger/OTel (`libs`)
+
+Modul `libs` (go.mod sendiri, jadi `logger` tetap tanpa dependensi OTel) menggabungkan logger ini
+dengan [golang-module-jaeger](https://github.com/funxdofficial/golang-module-jaeger): setiap log
+ditulis ke console/file dan, bila `ctx` membawa span, juga menjadi event di span itu.
+
+```go
+import (
+    jaegercfg "github.com/funxdofficial/golang-module-jaeger/config"
+    "github.com/funxdofficial/golang-module-jaeger/tracing"
+    "github.com/funxdofficial/golang-module-syslog/libs"
+    "github.com/funxdofficial/golang-module-syslog/logger"
+)
+
+err := libs.Init(libs.Config{
+    ServiceName: "param-service", // dipakai logger dan tracer
+    Logger:      logger.LoggerConfig{LogFile: "app.log"},
+    Tracing:     jaegercfg.Config{Endpoint: "http://localhost:4318"},
+})
+defer libs.Shutdown(context.Background())
+
+op := libs.GetTracing().Operation(ctx,
+    tracing.NewInteractionName("Clients ParamFactory Refresh"),
+    tracing.NewInteractionTypeType("grpc"))
+defer op.Finish()
+ctx = op.Context() // teruskan ctx ini ke layer berikutnya
+
+op.Info("Request", "refresh dimulai")              // console/.log + event di span
+libs.GetTracing().ErrorCtx(ctx, "gagal: %v", err)  // span aktif diambil dari ctx
+```
+
+- `Logger` dan `Tracing` adalah config asli kedua modul, jadi semua field-nya bisa dipakai. `ServiceName` di sub-config
+  menang atas yang di level atas. Endpoint `http://` otomatis `Insecure`; `https://` memakai TLS.
+  Untuk produksi isi `Tracing.SampleRatio` (kosong = semua request di-trace).
+- Hasil `Operation` wajib disimpan dan di-`Finish`; span yang tidak di-`Finish` tidak terkirim ke Jaeger.
+  Untuk log tanpa membuka span baru pakai `TraceCtx`/`DebugCtx`/`InfoCtx`/`SuccessCtx`/`WarningCtx`/`ErrorCtx`/`FatalCtx`.
+- Baris log memuat `TraceID` yang sama dengan trace di Jaeger. Tanpa span di `ctx`, log tetap ditulis tanpa `TraceID`.
+- `MinLevel` berlaku untuk keduanya: level yang difilter juga tidak menjadi event di span.
+- Span hanya punya empat level: `TRACE`→Debug, `SUCCESS`→Info, `FATAL`→Error. `Error` menandai span sebagai ERROR.
+- Struct bertag `sysmask` di-mask sebelum dikirim ke log maupun span.
+- Semua log dalam satu `Operation` (dan child-nya lewat `op.Context()`) memakai `TxnID` yang sama; UUID di `ctx` yang sudah ada tetap dipakai.
+- `libs.GetLogger()` mengembalikan `*logger.Logger` untuk `Start`/`Stop`, middleware, dan masking.
+
+Tanpa `libs`, hubungkan sendiri lewat `LoggerConfig.TraceIDFromContext` (pengambil trace ID dari `ctx`),
+`Logger.LogDepth` (log dari wrapper dengan caller yang benar), `Logger.Enabled`, dan `logger.Format`.
+
 ## Warna Output
 
 Di konsol (ANSI): timestamp magenta, token **`[LEVEL]`** sesuai tabel di bawah, `[START]`/`[STOP]` kuning, lokasi pemanggil (`Function:`) cyan, metadata lain putih terang, dan pesan SUCCESS hijau. Level **ERROR** dan **FATAL** ditulis ke **stderr**; lainnya ke **stdout**.
@@ -928,6 +974,14 @@ go run -tags gin_example .    # Gin
 go run -tags echo_example .   # Echo
 go run -tags http_example .   # net/http
 go run ./demo                 # demo semua API (menulis app.log)
+```
+
+Contoh `libs` (logger + tracing Jaeger) ada di modul `libs`:
+
+```bash
+cd libs
+go run ./examples/demo                                        # hanya log, span tidak dikirim
+JAEGER_ENDPOINT=http://localhost:4318 go run ./examples/demo  # kirim span ke Jaeger (OTLP HTTP)
 ```
 
 ## License

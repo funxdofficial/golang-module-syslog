@@ -121,6 +121,11 @@ type LoggerConfig struct {
 	// "depan,belakang" seperti tag sysmask. Dipakai untuk body HTTP mentah (LogRequestBody,
 	// LogResponseBody) dan Logger.MaskJSON. Contoh: {"phone": "2,2", "password": "0,0"}.
 	MaskJSONKeys map[string]string
+	// TraceIDFromContext (opsional): mengambil trace ID dari ctx, mis. dari span OpenTelemetry.
+	// Bila mengembalikan non-kosong, nilainya dipakai sebagai TraceID di log mandatory
+	// (mengalahkan WithTraceID) dan ditambahkan sebagai field "TraceID" di log standar.
+	// Dipanggil di goroutine pemanggil log, jadi harus cepat dan aman dipanggil paralel.
+	TraceIDFromContext func(ctx context.Context) string
 }
 
 var levelRank = map[string]int{"TRACE": 0, "DEBUG": 1, "INFO": 2, "SUCCESS": 3, "WARNING": 4, "ERROR": 5, "FATAL": 6}
@@ -129,6 +134,7 @@ var levelRank = map[string]int{"TRACE": 0, "DEBUG": 1, "INFO": 2, "SUCCESS": 3, 
 type logMessage struct {
 	level     string
 	uuid      string
+	traceID   string    // dari LoggerConfig.TraceIDFromContext; kosong = field tidak dicetak
 	body      string    // pesan yang sudah diformat di goroutine pemanggil (args tidak boleh dibaca worker: data race)
 	time      time.Time // waktu saat log dipanggil, bukan saat worker menulis
 	entry     *logEntry // For mandatory fields logging
@@ -149,9 +155,10 @@ type Logger struct {
 	lastFileErr        string        // error tulis file terakhir; hanya dipakai worker (cetak sekali, bukan per baris)
 	useFile            bool
 	enableConsole      bool
-	defaultServiceName string              // default dari LoggerConfig.ServiceName
-	minRank            int                 // dari LoggerConfig.MinLevel; level di bawahnya dibuang
-	maskJSONKeys       map[string]maskRule // dari LoggerConfig.MaskJSONKeys, key huruf kecil
+	defaultServiceName string                           // default dari LoggerConfig.ServiceName
+	minRank            int                              // dari LoggerConfig.MinLevel; level di bawahnya dibuang
+	maskJSONKeys       map[string]maskRule              // dari LoggerConfig.MaskJSONKeys, key huruf kecil
+	traceIDFromContext func(ctx context.Context) string // dari LoggerConfig.TraceIDFromContext; boleh nil
 	hostname           string
 	ipAddress          string
 
@@ -424,6 +431,7 @@ func StartLogger(config *LoggerConfig) (*Logger, error) {
 		defaultServiceName: config.ServiceName,
 		minRank:            minRank,
 		maskJSONKeys:       parseMaskJSONKeys(config.MaskJSONKeys),
+		traceIDFromContext: config.TraceIDFromContext,
 		hostname:           getHostname(),
 		ipAddress:          getLocalIP(),
 		logChan:            make(chan *logMessage, bufferSize), // Buffered channel with configurable capacity
@@ -465,6 +473,12 @@ func NewLoggerSimple(logFile string) (*Logger, error) {
 func (l *Logger) enabled(level string) bool {
 	rank, ok := levelRank[level]
 	return !ok || rank >= l.minRank
+}
+
+// Enabled melaporkan apakah level lolos MinLevel (tidak peka huruf besar/kecil).
+// Untuk wrapper yang meneruskan log ke tujuan lain dan ingin satu filter yang sama.
+func (l *Logger) Enabled(level string) bool {
+	return l != nil && l.enabled(strings.ToUpper(level))
 }
 
 // tryEnqueue sends msg to the async worker. Returns false if the logger is
@@ -643,12 +657,13 @@ type standardLogParts struct {
 	timestamp   string
 	level       string
 	uuid        string
+	traceID     string // kosong = field TraceID tidak dicetak
 	hostAtIP    string // isi kurung ke-4: hostname@ip
 	caller      string // isi kurung ke-5: file:line:function
 	messageBody string // sisa baris setelah kurung kelima + spasi
 }
 
-func (l *Logger) buildStandardLogParts(at time.Time, level, uuid, body, file string, line int, function string) standardLogParts {
+func (l *Logger) buildStandardLogParts(at time.Time, level, uuid, traceID, body, file string, line int, function string) standardLogParts {
 	if l == nil {
 		return standardLogParts{}
 	}
@@ -656,6 +671,7 @@ func (l *Logger) buildStandardLogParts(at time.Time, level, uuid, body, file str
 		timestamp:   at.Format(standardLogTimeLayout),
 		level:       level,
 		uuid:        fieldPipeEscaper.Replace(escapeControl(uuid)), // bisa dari input luar via WithUUID
+		traceID:     fieldPipeEscaper.Replace(escapeControl(traceID)),
 		hostAtIP:    l.hostname + "@" + l.ipAddress,
 		caller:      fmt.Sprintf("%s:%d:%s", file, line, function),
 		messageBody: fieldPipeEscaper.Replace(escapeControl(body)),
@@ -673,14 +689,20 @@ func formatBody(message string, args []interface{}) string {
 
 func (p standardLogParts) plainLine() string {
 	// Sama gaya pemisah & label seperti log mandatory (TxnID / Host / Caller).
-	return strings.Join([]string{
+	parts := []string{
 		fmt.Sprintf("[%s]", p.timestamp),
 		fmt.Sprintf("[%s]", p.level),
 		fmt.Sprintf("TxnID: %s", p.uuid),
+	}
+	if p.traceID != "" {
+		parts = append(parts, fmt.Sprintf("TraceID: %s", p.traceID))
+	}
+	parts = append(parts,
 		fmt.Sprintf("Host: %s", p.hostAtIP),
 		fmt.Sprintf("Function: %s", p.caller),
 		fmt.Sprintf("Message: %s", p.messageBody),
-	}, mandatoryFieldSep)
+	)
+	return strings.Join(parts, mandatoryFieldSep)
 }
 
 // consoleColoredLine baris konsol dengan ANSI; isi teks sama dengan plainLine tanpa kode warna.
@@ -716,6 +738,14 @@ func (p standardLogParts) consoleColoredLine() string {
 	b.WriteString("TxnID: ")
 	b.WriteString(p.uuid)
 	b.WriteString(ansiReset)
+
+	if p.traceID != "" {
+		writeSep()
+		b.WriteString(ansiBrightWhite)
+		b.WriteString("TraceID: ")
+		b.WriteString(p.traceID)
+		b.WriteString(ansiReset)
+	}
 
 	writeSep()
 	b.WriteString(ansiBrightWhite)
@@ -858,7 +888,7 @@ func (l *Logger) writeLog(msg *logMessage) {
 	} else if msg.entry != nil {
 		formatted = l.formatMandatoryMessage(*msg.entry)
 	} else {
-		p := l.buildStandardLogParts(msg.time, msg.level, msg.uuid, msg.body, msg.file, msg.line, msg.function)
+		p := l.buildStandardLogParts(msg.time, msg.level, msg.uuid, msg.traceID, msg.body, msg.file, msg.line, msg.function)
 		formatted = p.plainLine()
 		stdParts = &p
 	}
@@ -1102,16 +1132,47 @@ func (l *Logger) enqueueFormattedCtx(ctx context.Context, level, format string, 
 		return
 	}
 	file, line, function := getCallerInfo(3)
-	msg := &logMessage{
+	l.enqueueStandard(ctx, level, formatBody(format, args), file, line, function)
+}
+
+func (l *Logger) enqueueStandard(ctx context.Context, level, body, file string, line int, function string) {
+	_ = l.tryEnqueue(&logMessage{
 		level:    level,
 		uuid:     getUUIDFromContext(ctx),
-		body:     formatBody(format, args),
+		traceID:  l.traceIDFrom(ctx),
+		body:     body,
 		time:     TimestampWIB(),
 		file:     file,
 		line:     line,
 		function: function,
+	})
+}
+
+// traceIDFrom: trace ID dari LoggerConfig.TraceIDFromContext, "" bila tidak diset.
+func (l *Logger) traceIDFrom(ctx context.Context) string {
+	if l.traceIDFromContext == nil || ctx == nil {
+		return ""
 	}
-	_ = l.tryEnqueue(msg)
+	return l.traceIDFromContext(ctx)
+}
+
+// LogDepth menulis log standar seperti InfoCtx/ErrorCtx, untuk dipanggil dari wrapper:
+// skip = jumlah frame wrapper di antara LogDepth dan kode yang ingin tercatat sebagai
+// pemanggil (0 = pemanggil LogDepth sendiri). level: TRACE, DEBUG, INFO, SUCCESS,
+// WARNING, ERROR, FATAL (tidak peka huruf besar/kecil).
+func (l *Logger) LogDepth(ctx context.Context, skip int, level, format string, args ...interface{}) {
+	level = strings.ToUpper(level)
+	if l == nil || !l.enabled(level) {
+		return
+	}
+	file, line, function := getCallerInfo(skip + 2)
+	l.enqueueStandard(ctx, level, formatBody(format, args), file, line, function)
+}
+
+// Format memformat pesan persis seperti method log (struct bertag `sysmask` di-mask),
+// supaya teks yang sama bisa dikirim ke tujuan lain, mis. event di span tracing.
+func Format(format string, args ...interface{}) string {
+	return formatBody(format, args)
 }
 
 // ErrorfCtx logs a formatted error message with context
@@ -1217,6 +1278,9 @@ func (l *Logger) LogWithMandatoryFields(ctx context.Context, level string, flag 
 	id := getUUIDFromContext(ctx) // sekali: TxnID dan TraceID fallback harus sama
 	transactionID := getValueFromContext(ctx, TransactionIDKey, id)
 	traceID := getValueFromContext(ctx, TraceIDKey, id)
+	if otelTraceID := l.traceIDFrom(ctx); otelTraceID != "" {
+		traceID = otelTraceID
+	}
 	serviceName := getValueFromContext(ctx, ServiceNameKey, "unknown")
 	endpoint := getValueFromContext(ctx, EndpointKey, "unknown")
 	methodType := getValueFromContext(ctx, MethodKey, "unknown")
