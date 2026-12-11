@@ -89,7 +89,7 @@ func TestNewlinesEscaped(t *testing.T) {
 func TestUnicodeControlAndCtxUUIDEscaped(t *testing.T) {
 	l, read := fileLogger(t, LoggerConfig{})
 	// Console: UUID dari ctx tidak boleh membawa ESC mentah (warna milik logger sendiri boleh).
-	p := l.buildStandardLogParts(TimestampWIB(), "INFO", "id\x1b[2J", "m", "f.go", 1, "fn")
+	p := l.buildStandardLogParts(TimestampWIB(), "INFO", "id\x1b[2J", "", "m", "f.go", 1, "fn")
 	if strings.Contains(p.consoleColoredLine(), "id\x1b[2J") {
 		t.Errorf("console line leaks raw ESC from ctx UUID")
 	}
@@ -541,5 +541,47 @@ func TestStartFromHTTPRequestInfoBodyOptInAndCapped(t *testing.T) {
 	}
 	if !strings.Contains(out, "...(truncated)") || strings.Count(out, "z") > maxLoggedBodyBytes {
 		t.Error("opted-in body not capped at 4 KB")
+	}
+}
+
+type traceKey struct{}
+
+func traceFromCtx(ctx context.Context) string {
+	s, _ := ctx.Value(traceKey{}).(string)
+	return s
+}
+
+func TestTraceIDFromContext(t *testing.T) {
+	l, read := fileLogger(t, LoggerConfig{TraceIDFromContext: traceFromCtx})
+	ctx := context.WithValue(WithTraceID(context.Background(), "legacy"), traceKey{}, "otel-trace")
+	l.InfoCtx(ctx, "standar")
+	l.LogWithBody(ctx, "INFO", "mandatory", "")
+	l.InfoCtx(context.Background(), "tanpa trace")
+	lines := strings.Split(strings.TrimSpace(read()), "\n")
+	for _, line := range lines[:2] {
+		if strings.Count(line, " | TraceID: otel-trace | ") != 1 {
+			t.Errorf("trace id dari ctx tidak dipakai: %s", line)
+		}
+	}
+	if strings.Contains(lines[2], "TraceID:") {
+		t.Errorf("TraceID tercetak tanpa trace: %s", lines[2])
+	}
+}
+
+func wrapLog(l *Logger, msg string) { l.LogDepth(context.Background(), 1, "warning", msg) }
+
+func TestLogDepthSkipsWrapperFrames(t *testing.T) {
+	l, read := fileLogger(t, LoggerConfig{MinLevel: "INFO"})
+	wrapLog(l, "lewat wrapper")
+	l.LogDepth(context.Background(), 0, "DEBUG", "terfilter")
+	out := read()
+	if !strings.Contains(out, "[WARNING]") || !strings.Contains(out, ":TestLogDepthSkipsWrapperFrames | Message: lewat wrapper") {
+		t.Errorf("caller bukan fungsi tes: %s", out)
+	}
+	if strings.Contains(out, "terfilter") {
+		t.Errorf("MinLevel tidak berlaku di LogDepth: %s", out)
+	}
+	if !l.Enabled("error") || l.Enabled("debug") {
+		t.Error("Enabled tidak mengikuti MinLevel")
 	}
 }
